@@ -123,6 +123,12 @@ successful activation took 28 seconds end to end. A stalled eject once took
 Give it minutes, not seconds. `xgm-egpu` waits 180 s by default and prints a
 reassurance at 20 s so you do not panic and power-cycle mid-transition.
 
+Its own hang capture used to break that rule: it set `hung_task_panic=1` with a
+30 s timeout, so an eject that blocked the writer for longer became a kernel
+panic. That is most likely what a 2023 X13 hit in Hybrid mode on 2026-11-11.
+Since 2026-11-13 a blocked task is logged with its stack, and only lockups and
+oopses panic.
+
 ---
 
 ## 4. What actually stalls the eject

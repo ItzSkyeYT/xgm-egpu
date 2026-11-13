@@ -213,7 +213,8 @@ assert_not "does NOT dump the full usage"         "$out" "Options:"
 echo "== capture =="
 assert_eq  "sysctl list is well-formed key=value"  "$(printf '%s\n' "${CAPTURE_SYSCTLS[@]}" | grep -cvE '^[a-z_.]+=[0-9]+$')" "0"
 assert_has "arms the hard-lockup detector"         "${CAPTURE_SYSCTLS[*]}" "kernel.nmi_watchdog=1"
-assert_has "hung_task -> panic (the D-state case)" "${CAPTURE_SYSCTLS[*]}" "kernel.hung_task_panic=1"
+assert_has "a blocked eject is logged, not a panic" "${CAPTURE_SYSCTLS[*]}" "kernel.hung_task_panic=0"
+assert_has "lockups still panic"                   "${CAPTURE_SYSCTLS[*]}" "kernel.softlockup_panic=1"
 need_root() { :; }
 out=$(DRY_RUN=1 sub cmd_capture arm 2>&1); rc=$?
 assert_eq  "dry-run arm rc 0"                      "$rc" "0"
@@ -240,6 +241,14 @@ printf 'Panic#1 Part1\n[  123.4] BUG: kernel NULL\n' > "$T/pstore/dmesg-efi-1"
 out=$(sub cmd_capture read 2>&1); rc=$?
 assert_eq  "read with a record -> rc 0"            "$rc" "0"
 assert_has "read prints the record"                "$out" "kernel NULL"
+rm -f "$T/pstore"/*
+echo Y > "$T/efi_pstore_disable"
+out=$(sub cmd_capture read 2>&1)
+assert_eq  "read turns a boot-disabled efi_pstore on" "$(cat "$T/efi_pstore_disable")" "0"
+assert_has "and says so"                           "$out" "efi_pstore was off since boot"
+out=$(sub cmd_capture read 2>&1)
+assert_not "leaves an enabled one alone"           "$out" "was off since boot"
+rm -f "$T/efi_pstore_disable"
 out=$(sub cmd_capture bogus 2>&1); rc=$?
 assert_eq  "unknown subcommand -> rc 1"            "$rc" "1"
 

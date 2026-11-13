@@ -451,7 +451,7 @@ cmd_go() {
     if [[ -n $holders ]] && in_graphical_session; then
         die "your compositor holds the internal GPU open: $holders
      --force-kill would end this session. Either:
-         xgm-egpu desktop pin     then log out and back in (kwin never opens NVIDIA again), or
+         xgm-egpu desktop pin     then log out and back in (kwin never opens NVIDIA again; 'unpin' undoes it), or
          Ctrl+Alt+F3, log in there, and run '$0 go' from the TTY (the display
          manager is stopped and started again for you)."
     fi
@@ -1559,12 +1559,18 @@ freeze_link() {
 # `capture` arms the kernel so the next hang becomes a PANIC WITH A BACKTRACE
 # written to EFI-backed pstore (survives the reboot), and optionally streams
 # kernel messages live to another host over netconsole. All runtime; no reboot to arm.
+#
+# A task blocked in the eject is logged, never turned into a panic. It used to be
+# (hung_task_panic=1): on 2026-11-11 a 2023 X13 in Hybrid mode panicked 30 s into
+# the write that ejects its RTX 4070, although an eject has taken 856 s and then
+# completed (FINDINGS §3). The machine stays up through such a stall, so the
+# hung-task report and its stack reach the journal and the run's kernel log anyway.
 CAPTURE_SYSCTLS=(
     kernel.nmi_watchdog=1          # hard-lockup detector (perf NMI) — catches IRQs-off hangs
     kernel.hardlockup_panic=1
     kernel.softlockup_panic=1
-    kernel.hung_task_panic=1       # D-state > hung_task_timeout -> panic (cf. the eject wedges)
-    kernel.hung_task_timeout_secs=30   # default 120 is too slow for a wedged eject
+    kernel.hung_task_panic=0       # D-state > hung_task_timeout -> a stack in the log, not a panic (see above)
+    kernel.hung_task_timeout_secs=30   # so that report comes early; the default is 120
     kernel.panic_on_oops=1
     kernel.panic_on_rcu_stall=1
     kernel.panic=30                # come back on its own 30s after the panic
@@ -1638,6 +1644,15 @@ cmd_capture() {
         ok "it will panic and reboot itself in ~30s; afterwards:   $0 capture read"
         ;;
       read)
+        need_root
+        # The panic that wrote the record also rebooted, and where the kernel has
+        # CONFIG_EFI_VARS_PSTORE_DEFAULT_DISABLE=y (CachyOS) the EFI backend comes
+        # back off: the record stays in the EFI variables and $PSTORE looks empty.
+        # Turning the backend on registers it, which reads its records in.
+        if [[ -w $EFI_PSTORE_DISABLE && $(cat "$EFI_PSTORE_DISABLE" 2>/dev/null) =~ ^(Y|1)$ ]]; then
+            echo 0 > "$EFI_PSTORE_DISABLE" 2>/dev/null &&
+                info "efi_pstore was off since boot; turned it on to read what the last panic left"
+        fi
         if ! ls "$PSTORE"/* >/dev/null 2>&1; then
             [[ -d $PSTORE ]] || { info "$PSTORE does not exist"; return 1; }
             info "no records in $PSTORE (no panic since arming, or pstore not mounted at boot)"
@@ -2387,7 +2402,7 @@ kill_nv_holders() {
             [[ -n $pid ]] || continue
             comm=$(cat "/proc/$pid/comm" 2>/dev/null)
             [[ $comm =~ ^($COMPOSITORS)$ ]] && die "$comm ($pid) holds the GPU and it is your desktop session: killing it logs you out.
-     Either:   xgm-egpu desktop pin      then log out and back in (kwin never opens NVIDIA again), or
+     Either:   xgm-egpu desktop pin      then log out and back in (kwin never opens NVIDIA again; 'unpin' undoes it), or
                run this from a TTY (Ctrl+Alt+F3): the display manager is stopped and started again for you."
         done <<<"$h"
     fi
@@ -3262,8 +3277,9 @@ Research and recovery
                                bind one driver layer to an enumerated eGPU and watch
                                (after 'on --no-reload'; a resident nvidia_drm refuses)
   xgm-egpu watch [SECS] [FILE] sample the power state every 0.5 s
-  xgm-egpu capture [arm|read]  armed by on/bind: a hang becomes a panic with a
-                               backtrace in EFI pstore; 'read' after the reboot
+  xgm-egpu capture [arm|read]  armed by on/bind: a lockup or oops becomes a panic
+                               with a backtrace in EFI pstore (a slow eject is only
+                               logged); 'read' after the reboot
   xgm-egpu link-speed <1-4>    pin the root port's target generation and retrain
   xgm-egpu ec [--dump]         decode the EC's XGM state block (connect/lock/AC)
 

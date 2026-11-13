@@ -97,9 +97,64 @@ a kernel panic a while later. In Integrated mode the first `go` brought the
 RTX 5070 up and `nvidia-smi` saw it. The reference 2021 X13 works in Hybrid
 mode, with the eject.
 
-If Hybrid mode panics for you too, the log of that run is the useful part:
-`xgm-egpu logs` lists the runs and `xgm-egpu logs show` prints one, kernel log
-included. Put it in an issue.
+The panic was most likely `xgm-egpu`'s own hang capture. The log of the run
+from the TTY stops at `Writing 1 to egpu_enable`, the write that ejects the internal
+RTX 4070, and the capture then turned any task blocked for more than 30 s into
+a panic. An eject that slow is a stall, not necessarily a death:
+[Findings §3](../FINDINGS.md#3-blocking-is-structural-and-slow-is-not-stuck)
+has one that took 856 s and completed. Since 2026-11-13 the capture logs a
+blocked task with its stack and the run keeps waiting. Why the RTX 4070's eject
+is that slow is not known yet; Integrated mode avoids it altogether.
+
+If Hybrid mode panics for you too, two things are useful in an issue: the log
+of that run (`xgm-egpu logs` lists the runs, `xgm-egpu logs show` prints one,
+kernel log included), and what the kernel recorded at the panic:
+
+```sh
+sudo xgm-egpu capture read
+```
+
+On versions before 2026-11-13, and on CachyOS, the EFI backend that holds that
+record is switched off again at every boot, so turn it on first or `capture
+read` finds nothing:
+
+```sh
+echo 0 | sudo tee /sys/module/efi_pstore/parameters/pstore_disable
+```
+
+---
+
+## `off` from the desktop: `kwin_wayland ... holds the GPU`
+
+Unless it is told otherwise, kwin opens every GPU it finds, including one that
+appears while you are logged in. After `go` it holds the eGPU, and `off` would
+have to kill it, which ends your session, so `off` refuses.
+
+`desktop pin` (no sudo), then log out and back in once. It *pins* kwin to the
+laptop's own GPU, so kwin never opens an NVIDIA device. `desktop unpin` is the
+opposite: it removes the pin, and kwin goes back to grabbing every GPU.
+Games still run on the eGPU with `prime-run`; the pin only decides where kwin
+draws the desktop.
+
+```sh
+xgm-egpu desktop pin
+# log out, log in, go, then:
+sudo xgm-egpu desktop status     # wants: the laptop's card, and "kwin holds NVIDIA: 0 fds"
+```
+
+If `status` shows a valid pin and kwin still holds NVIDIA fds, list them and
+put that in an issue:
+
+```sh
+sudo ls -l /proc/$(pgrep -x kwin_wayland)/fd | grep -E 'nvidia|dri'
+```
+
+`desktop pin --outputs` (a monitor on the eGPU's own ports) lets kwin hold the
+eGPU on purpose; `off` then runs from a TTY.
+
+You do not need `off` before shutting down. While the eGPU is on, a shutdown
+guard runs `off` as part of any reboot or power-off (look for `shutdown guard
+armed` in the `go` output), and `xgm-egpu logs` shows that run afterwards.
 
 ---
 
