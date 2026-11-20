@@ -63,6 +63,7 @@ ETC_MODPROBE_D=${XGM_ETC_MODPROBE_D:-/etc/modprobe.d}
 AUTOPROBE=${XGM_AUTOPROBE:-/sys/bus/pci/drivers_autoprobe}
 SYS_MODULE=${XGM_SYS_MODULE:-/sys/module}
 SYSFS_PCI=${XGM_SYSFS_PCI:-/sys/bus/pci/devices}
+PCI_DRIVERS=${XGM_PCI_DRIVERS:-/sys/bus/pci/drivers}
 DRM_POLL=${XGM_DRM_POLL:-/sys/module/drm_kms_helper/parameters/poll}
 PSTORE=${XGM_PSTORE:-/sys/fs/pstore}
 EFI_PSTORE_DISABLE=${XGM_EFI_PSTORE_DISABLE:-/sys/module/efi_pstore/parameters/pstore_disable}
@@ -2561,11 +2562,22 @@ fence_audio_function() {
 }
 bind_gpu_by_hand() {
     local gpu=$1
-    [[ $DRY_RUN -eq 1 ]] && { info "  would: modprobe nvidia; echo $gpu > /sys/bus/pci/drivers/nvidia/bind"; return 0; }
-    modprobe nvidia 2>/dev/null || true
+    [[ $DRY_RUN -eq 1 ]] && { info "  would: modprobe nvidia; echo $gpu > $PCI_DRIVERS/nvidia/bind"; return 0; }
+    # nvidia.ko refuses to load when its init probes no GPU ("NVRM: No NVIDIA GPU found"),
+    # and with drivers_autoprobe=0 registering a driver probes nothing. When nothing has
+    # loaded the module yet (the laptop's own dGPU off: Integrated/Eco mode, or none) the
+    # load must happen with autoprobe on. Safe here: the audio function is already fenced,
+    # and nvidia matches only the GPU. 2026-11-19, a GV302XI in Integrated mode: this bind
+    # failed every time and only the later reload_nvidia, after autoprobe_restore, bound it.
+    if [[ ! -d $PCI_DRIVERS/nvidia ]]; then
+        local was; was=$(cat "$AUTOPROBE" 2>/dev/null)
+        echo 1 > "$AUTOPROBE" 2>/dev/null
+        modprobe nvidia 2>/dev/null || warn "  modprobe nvidia failed (dmesg | grep NVRM)"
+        [[ -n $was ]] && echo "$was" > "$AUTOPROBE" 2>/dev/null
+    fi
     if [[ -e $SYSFS_PCI/$gpu/driver ]]; then
-        info "  nvidia already bound to $gpu"
-    elif echo "$gpu" > /sys/bus/pci/drivers/nvidia/bind 2>/dev/null; then
+        ok "  nvidia bound to $gpu (audio function left alone)"
+    elif { echo "$gpu" > "$PCI_DRIVERS/nvidia/bind"; } 2>/dev/null; then
         ok "  nvidia bound to $gpu by hand (audio function left alone)"
     else
         warn "  manual bind of nvidia to $gpu failed"; return 1

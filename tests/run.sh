@@ -401,6 +401,34 @@ assert_eq  "no audio function -> rc 0"                   "$rc" "0"
 assert_has "...and says so"                              "$out" "nothing to fence"
 assert_eq  "audio is fenced by default"                  "$NO_AUDIO" "1"
 
+echo "== binding the GPU by hand =="
+# modprobe stand-in: like nvidia.ko, it only loads if its init probes a GPU, which needs autoprobe on
+modprobe() {
+    printf '%s\n' "$(cat "$AUTOPROBE")" >> "$T/modprobe.seen"
+    [[ ${FAKE_NVIDIA_LOADS:-1} -eq 1 && $(cat "$AUTOPROBE") == 1 ]] || return 1
+    mkdir -p "$PCI_DRIVERS/nvidia"; : > "$PCI_DRIVERS/nvidia/bind"
+    ln -sfn "$PCI_DRIVERS/nvidia" "$T/pci/0000:01:00.0/driver"
+}
+PCI_DRIVERS=$T/drivers; mkdir -p "$PCI_DRIVERS" "$T/pci/0000:01:00.0"; printf '0\n' > "$AUTOPROBE"; rm -f "$T/modprobe.seen"
+out=$(DRY_RUN=0 bind_gpu_by_hand 0000:01:00.0 2>&1); rc=$?
+assert_eq  "module not resident: binds -> rc 0"          "$rc" "0"
+assert_eq  "...loading nvidia with autoprobe on"         "$(cat "$T/modprobe.seen")" "1"
+assert_eq  "...and autoprobe is back off afterwards"     "$(cat "$AUTOPROBE")" "0"
+assert_has "...and says the GPU is bound"                "$out" "nvidia bound to 0000:01:00.0"
+rm -f "$T/pci/0000:01:00.0/driver" "$T/modprobe.seen"
+out=$(DRY_RUN=0 bind_gpu_by_hand 0000:01:00.0 2>&1); rc=$?
+assert_eq  "module resident: bound by hand -> rc 0"      "$rc" "0"
+assert_eq  "...without loading anything"                 "$(cat "$T/modprobe.seen" 2>/dev/null)" ""
+assert_eq  "...through the driver's bind file"           "$(cat "$PCI_DRIVERS/nvidia/bind")" "0000:01:00.0"
+assert_eq  "...autoprobe left off"                       "$(cat "$AUTOPROBE")" "0"
+rm -rf "${PCI_DRIVERS:?}/nvidia"
+out=$(FAKE_NVIDIA_LOADS=0 DRY_RUN=0 bind_gpu_by_hand 0000:01:00.0 2>&1); rc=$?
+assert_eq  "nvidia will not load -> rc 1"                "$rc" "1"
+assert_has "...and says where to look"                   "$out" "modprobe nvidia failed"
+assert_not "...without bash's own redirection error"     "$out" "No such file|non esistente"
+assert_eq  "...autoprobe still restored"                 "$(cat "$AUTOPROBE")" "0"
+unset -f modprobe; rm -rf "${PCI_DRIVERS:?}" "$T/pci/0000:01:00.0" "$T/modprobe.seen"
+
 echo "== freeze-link =="
 assert_eq  "freeze is opt-in"                           "$FREEZE_LINK" "0"
 out=$(DRY_RUN=1 ROOT_PORT=0000:00:01.1 freeze_link 0000:01:00.0 2>&1); rc=$?
