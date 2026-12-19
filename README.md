@@ -34,17 +34,20 @@ that, and [FINDINGS.md](FINDINGS.md) is the hunt, dead ends included.
 
 ```sh
 git clone https://github.com/ItzSkyeYT/xgm-egpu && cd xgm-egpu
-sudo ./install.sh --link   # installs xgm-egpu as a link, so a git pull updates it
-xgm-egpu detect            # read-only: what it worked out about your laptop
-xgm-egpu status            # read-only: egpu_connected must say 1 with the dock attached
-xgm-egpu desktop pin       # KDE, once: keeps the desktop off the NVIDIA GPU. Log out and back in after.
+sudo ./install.sh --link   # install (as a link: git pull updates it)
+xgm-egpu detect            # read-only: what it found on your laptop
+xgm-egpu status            # read-only: egpu_connected must say 1
+xgm-egpu desktop pin       # KDE, once; then log out and back in
 ```
+
+`desktop pin` keeps KDE off the NVIDIA GPU, so the eGPU can be switched on and off without ending your
+session.
 
 Then, with the dock plugged in, its cable bar locked and the laptop on mains power:
 
 ```sh
-sudo xgm-egpu go           # switch on (up to two minutes: slow is not stuck)
-sudo xgm-egpu off          # switch off, or just shut down: off runs by itself
+sudo xgm-egpu go           # on (up to two minutes: slow is not stuck)
+sudo xgm-egpu off          # off, or just shut down: it runs by itself
 ```
 
 Steam and Proton games find the eGPU on their own. OpenGL games need `prime-run %command%` as their
