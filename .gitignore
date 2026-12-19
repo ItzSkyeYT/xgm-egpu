@@ -5,3 +5,11 @@ ec-*.txt
 *.tmp
 /tmp/
 __pycache__/
+# kernel module build output (kmod/; go builds its own copy under the state dir)
+kmod/*.o
+kmod/*.ko
+kmod/*.mod
+kmod/*.mod.c
+kmod/.*.cmd
+kmod/modules.order
+kmod/Module.symvers

@@ -536,6 +536,12 @@ never took effect (§8 explains why), so that claim was never actually tested.
 > box) and `--no-kms` (never powers the display engine; a working render-only
 > eGPU). The next run should be `--mask-pciehp` with capture armed.
 
+> **13 Dec 2026, driver change on this machine:** it moved from the proprietary 580xx modules to NVIDIA's
+> 620 branch with the **open** modules (CachyOS ships 620 only that way; Blender's OptiX needed it). The
+> GSP-off path above therefore needs 580xx back first: a backup with a one-command restore script is kept
+> outside this repo (see the boot runbook). The working setup (Gen3, `drm nokms`, install rules, desktop pin)
+> doesn't depend on it.
+
 > ### Correction, 2026-09-09 evening: the display-layer options never applied
 >
 > Reading the journals of the three dying boots side by side with the driver
@@ -1025,6 +1031,36 @@ for lock verification and a human click) is a real candidate for the remaining
 instability.
 
 ---
+
+## A link drop that needs a reboot (the 620 open driver)
+
+On 2026-12-13 the reference machine moved to NVIDIA 620 with the open modules (GSP always on). On 2026-12-19
+the link started dropping (Xid 79) in games, and every drop left the machine needing a power cycle.
+
+**Why a drop needs a reboot.** After Xid 79 the kernel logged `Attempting to remove device 0000:01:00.0 with
+non-zero usage count!`, and the PCIe hotplug thread then sat in `nv_pci_remove_helper` (kernel-open/nvidia/nv-pci.c),
+which polls until the card's usage count reaches zero. On the 18:21 drop that never happened: the game, Steam and the
+overlay were closed, `nvidia_uvm`, `nvidia_drm` and `nvidia_modeset` were unloaded, a full `sudo lsof` showed no
+handle on any NVIDIA device node, and the wait never ended: it was still going when the machine was rebooted
+an hour and a half later, with the power button. The driver leaked the reference itself. The waiting thread holds the hotplug lock, so the next `off` (an ACPI eject) queued behind it, EC
+events stalled with it (battery and Fn keys), and the shutdown hung at `device_shutdown` until the power button.
+
+The same loop skips the wait for cards the driver calls external: "For eGPU, fall off the bus along with clients
+active is a valid scenario." `RmCheckForExternalGpu` (src/nvidia/arch/nvalloc/unix/src/osinit.c) says yes only for a
+GPU behind an Intel Thunderbolt 3 bridge on its approved list, so the XG Mobile on its AMD root port never qualifies.
+
+**The workaround.** `kmod/xgm_egpu_external.c` puts a kretprobe on `RmCheckForExternalGpu` and makes it return 1.
+`go` builds it for the running kernel and loads it right before switching the eGPU on (a driver reload would leave an
+earlier probe dead), and `off` unloads it right before the internal GPU comes back, so the internal GPU stays an
+ordinary GPU. NVIDIA's files are not changed.
+
+**What it did, in that day's kernel logs.** Without the module, every game run on 620 dropped the link, the earlier
+ones within two minutes. With it loaded, no boot logged a single Xid 79: about ten minutes of Deadzone: Rogue in
+render mode, then two hours in display mode with several game sessions and logins. Why it stops the drops is not
+known; the external flag changes more than the remove path (a guess: it skips the handler for the laptop's platform
+power requests). The faster removal itself has not been seen yet, because no link has dropped with the module loaded:
+that part rests on NVIDIA's code. Two test records from that evening that looked like quick removals turned out to be
+`go` ejecting the internal GPU and a deliberate `off`.
 
 ## Open questions
 

@@ -429,6 +429,37 @@ assert_not "...without bash's own redirection error"     "$out" "No such file|no
 assert_eq  "...autoprobe still restored"                 "$(cat "$AUTOPROBE")" "0"
 unset -f modprobe; rm -rf "${PCI_DRIVERS:?}" "$T/pci/0000:01:00.0" "$T/modprobe.seen"
 
+echo "== off with a dead eGPU and the dock attached =="
+# the firmware never confirms the disable in that state (EBUSY): say so before stopping the display manager.
+# Called through $( ), so these stubs live and die in that subshell; the assertions stay out here.
+off_with_dead_egpu() {
+    need_root() { :; }; check_interface() { :; }; unseal_nvkms_door() { :; }
+    dm_stop_for_run() { echo "DISPLAY MANAGER STOPPED"; }; release_internal_gpu() { :; }; guarded_write() { echo "WROTE $1"; }
+    read_attr() { case $1 in *egpu_enable*) echo 1 ;; *egpu_connected*) echo "$FAKE_CONNECTED" ;; *) echo 0 ;; esac; }
+    egpu_bdf() { return 1; }                                   # nothing on the bus
+    cmd_off
+}
+out=$(FAKE_CONNECTED=1 DRY_RUN=0 off_with_dead_egpu 2>&1); rc=$?
+assert_eq  "dead eGPU, dock attached -> off refuses"       "$rc" "1"
+assert_has "...and says to unplug first"                   "$out" "unplug the XGM cable"
+assert_not "...before stopping the display manager"        "$out" "DISPLAY MANAGER STOPPED|WROTE"
+out=$(FAKE_CONNECTED=0 DRY_RUN=1 off_with_dead_egpu 2>&1)
+assert_not "dock unplugged -> off goes ahead"               "$out" "unplug the XGM cable"
+assert_has "...as far as the dry-run stop"                 "$out" "DISPLAY MANAGER STOPPED"
+
+echo "== KDE's stats service is stopped for the switch and started again =="
+stats_run() {   # through $( ): the systemctl stub and the exit hook stay in that subshell
+    systemctl() { echo "systemctl $*" >> "$T/systemctl.log"; return 0; }
+    desktop_stats_stop
+}
+rm -f "$T/systemctl.log"
+out=$(SUDO_USER=mel DRY_RUN=0 stats_run 2>&1)
+assert_has "stopped as the desktop user"                   "$(cat "$T/systemctl.log")" "--user -M mel@ stop plasma-ksystemstats"
+assert_has "...and started again when the run ends"        "$(cat "$T/systemctl.log")" "--user -M mel@ start plasma-ksystemstats"
+rm -f "$T/systemctl.log"
+out=$(SUDO_USER='' DRY_RUN=0 stats_run 2>&1)
+assert_eq  "no desktop user (plain root) -> left alone"    "$(cat "$T/systemctl.log" 2>/dev/null)" ""
+
 echo "== freeze-link =="
 assert_eq  "freeze is opt-in"                           "$FREEZE_LINK" "0"
 out=$(DRY_RUN=1 ROOT_PORT=0000:00:01.1 freeze_link 0000:01:00.0 2>&1); rc=$?

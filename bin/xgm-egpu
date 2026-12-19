@@ -159,6 +159,10 @@ SEAL_NVKMS=1          # with --no-kms: bind-mount /dev/null over /dev/nvidia-mod
                       # --no-seal skips it (deliberately reproducing the client-triggered death).
 AUTO_CAPTURE=1        # arm the hang capture (pstore + panic-on-hang + netconsole) inside
                       # 'on' and 'bind' before the risky step; --no-capture skips it
+EXTERNAL_HOOK=1       # load kmod/xgm_egpu_external.ko just before the eGPU is switched on, so NVIDIA's
+                      # driver treats it as an external GPU: a link drop then frees the card at once
+                      # instead of wedging the PCI hotplug lock until a power cycle, and no game run with
+                      # it has dropped the link (2026-12-19). --no-external-hook skips it
 RELOAD_NVIDIA=1       # modprobe the NVIDIA stack back after a successful switch;
                       # --no-reload leaves the eGPU enumerated but unbound
 
@@ -419,6 +423,65 @@ desktop_user_env() {
     [[ -n $pid ]] || return 1
     tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -E '^(DISPLAY|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|XAUTHORITY|HOME|PATH|XDG_SESSION_TYPE)='
 }
+# ---- the external-GPU hook (kmod/xgm_egpu_external.c) ---------------------------------------------
+# NVIDIA's driver only calls a GPU external behind an approved Intel Thunderbolt 3 bridge. For any other card a
+# link drop makes nv_pci_remove wait for a usage count that, on the 620 driver, can leak: the wait never ends,
+# the PCI hotplug lock stays held and only a power cycle helps. The hook makes RmCheckForExternalGpu answer
+# yes while the eGPU is on. It is loaded right before the switch (after any driver reload, which would leave an
+# earlier hook dead) and unloaded right before 'off' brings the internal GPU back.
+KMOD_NAME=xgm_egpu_external
+KMOD_SRC=$(dirname "$(readlink -f "$0")")/../kmod
+HOOK_LOADED_AT=
+
+kmod_dir() { echo "$STATE_DIR/kmod/$(uname -r)"; }
+
+external_hook_build() {
+    local dir build; dir=$(kmod_dir); build=/usr/lib/modules/$(uname -r)/build
+    [[ -d $build ]] || { warn "  kernel headers missing ($build): cannot build the external-GPU hook"; return 1; }
+    [[ -f $KMOD_SRC/$KMOD_NAME.c ]] || { warn "  hook source missing ($KMOD_SRC)"; return 1; }
+    mkdir -p "$dir" && cp "$KMOD_SRC/$KMOD_NAME.c" "$KMOD_SRC/Kbuild" "$dir/" || return 1
+    local llvm=(); grep -q clang /proc/version && llvm=(LLVM=1)
+    info "  building the external-GPU hook for $(uname -r)"
+    make -s -C "$build" M="$dir" "${llvm[@]}" modules >"$dir/build.log" 2>&1 \
+        || { warn "  build failed, see $dir/build.log"; return 1; }
+    [[ -f $dir/$KMOD_NAME.ko ]]
+}
+
+external_hook_load() {
+    if [[ $EXTERNAL_HOOK -ne 1 ]]; then info "External-GPU hook skipped (--no-external-hook)"; return 0; fi
+    info "Loading the external-GPU hook (NVIDIA then handles the eGPU like a Thunderbolt eGPU; --no-external-hook to skip)"
+    [[ $DRY_RUN -eq 1 ]] && { ok "dry run — would load $KMOD_NAME"; return 0; }
+    [[ -e /sys/module/nvidia ]] || modprobe nvidia 2>/dev/null \
+        || { warn "  the nvidia module is not loaded: continuing WITHOUT the hook"; return 1; }
+    local ko; ko=$(kmod_dir)/$KMOD_NAME.ko
+    if [[ ! -f $ko || $KMOD_SRC/$KMOD_NAME.c -nt $ko ]]; then
+        external_hook_build || { warn "  continuing WITHOUT the hook: a link drop will need a reboot"; return 1; }
+    fi
+    # Always insert afresh: a hook registered on an earlier load of nvidia.ko is dead after a driver reload.
+    [[ -e /sys/module/$KMOD_NAME ]] && rmmod "$KMOD_NAME" 2>/dev/null
+    if insmod "$ko" 2>/dev/null; then
+        HOOK_LOADED_AT=$(date +%s); ok "  hook loaded"
+    else
+        warn "  insmod failed: continuing WITHOUT the hook"; return 1
+    fi
+}
+
+# After the switch: did NVIDIA ask whether the eGPU is external, and get yes?
+external_hook_check() {
+    [[ -n $HOOK_LOADED_AT ]] || return 0
+    if grep -q "$KMOD_NAME: .*now 1" < <(journalctl -k --since "@$HOOK_LOADED_AT" --no-pager 2>/dev/null); then
+        ok "eGPU handled as an external GPU (the hook fired)"
+    else
+        warn "the external-GPU hook did not fire for this start: a link drop would need a reboot"
+    fi
+}
+
+external_hook_unload() {
+    [[ -e /sys/module/$KMOD_NAME ]] || return 0
+    [[ $DRY_RUN -eq 1 ]] && { ok "dry run — would unload $KMOD_NAME"; return 0; }
+    rmmod "$KMOD_NAME" 2>/dev/null && info "Unloaded the external-GPU hook (the internal GPU comes back as an ordinary GPU)"
+}
+
 cmd_go() {
     need_root; check_interface
     trap '' HUP
@@ -471,6 +534,7 @@ cmd_go() {
     IFS='|' read -r name gen width <<<"$(nvidia-smi -i "$bdf" --query-gpu=name,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader 2>/dev/null | sed 's/, /|/g')"
     [[ -n $name ]] || die "nvidia-smi cannot read the eGPU at $bdf"
     ok "nvidia-smi: $name, PCIe Gen${gen:-?} x${width:-?}"
+    external_hook_check
     local user=${SUDO_USER:-} envs=() renderer
     if [[ -n $user ]] && command -v glxinfo >/dev/null 2>&1 && mapfile -t envs < <(desktop_user_env "$user") && [[ ${#envs[@]} -gt 0 ]]; then
         renderer=$(runuser -u "$user" -- env -i "${envs[@]}" __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only timeout 20 glxinfo -B 2>/dev/null | grep -oP 'OpenGL renderer string: \K.*')
@@ -1750,9 +1814,16 @@ death_recovery_hint() {
 nv_is_open() {
     # Open kernel module reports "Open Kernel Module" in its version string, and
     # a Dual MIT/GPL license. Proprietary reports neither.
-    grep -qi 'open kernel module' "$NV_VERSION" 2>/dev/null && return 0
-    [[ $(modinfo -F license nvidia 2>/dev/null) == *MIT* ]] && return 0
-    return 1
+    # The LOADED module's version string decides whenever there is one. The on-disk
+    # module's licence (modinfo) is only the fallback with nothing loaded: right after
+    # a driver change it can differ from what is running, and consulting it first made
+    # the tests depend on the machine (they failed once this one moved to the open
+    # 620 modules, 2026-12-13).
+    if [[ -r $NV_VERSION ]]; then
+        grep -qi 'open kernel module' "$NV_VERSION"
+        return
+    fi
+    [[ $(modinfo -F license nvidia 2>/dev/null) == *MIT* ]]
 }
 
 cmd_gsp() {
@@ -2428,6 +2499,30 @@ kill_nv_holders() {
     [[ $DRY_RUN -eq 1 ]] || sleep 2
 }
 
+# KDE's stats service (plasma-ksystemstats) runs `nvidia-smi dmon` whenever System Monitor shows a
+# GPU page, and that process holds /dev/nvidia* like any other client: Faith's 'off' named it as a
+# holder (2026-11-19). The service also lists the GPUs only when it starts, so it never notices the
+# eGPU taking the internal dGPU's PCI address, and showed the GTX 1650's name and memory for the
+# RTX 3060 (2026-12-19). Stopped for the switch and started again when the run ends, it is neither
+# in the way nor out of date. Only the desktop user's own instance, and only if it was running.
+STATS_STOPPED=
+desktop_stats_stop() {
+    local u=${SUDO_USER:-}
+    [[ -n $u && $u != root ]] || return 0
+    systemctl --user -M "$u@" is-active --quiet plasma-ksystemstats.service 2>/dev/null || return 0
+    if [[ $DRY_RUN -eq 1 ]]; then info "  would stop $u's plasma-ksystemstats (KDE's GPU statistics) for the switch"; return 0; fi
+    systemctl --user -M "$u@" stop plasma-ksystemstats.service 2>/dev/null || return 0
+    STATS_STOPPED=$u
+    info "  stopped $u's plasma-ksystemstats (KDE's GPU statistics) for the switch"
+    add_exit_hook desktop_stats_start
+}
+desktop_stats_start() {
+    [[ -n $STATS_STOPPED ]] || return 0
+    systemctl --user -M "$STATS_STOPPED@" start plasma-ksystemstats.service 2>/dev/null &&
+        info "  plasma-ksystemstats started again, listing the GPUs afresh"
+    STATS_STOPPED=
+}
+
 release_internal_gpu() {
     info "Releasing the internal dGPU before the ACPI eject"
 
@@ -2438,6 +2533,7 @@ release_internal_gpu() {
             [[ $DRY_RUN -eq 1 ]] || systemctl stop "$svc"
         fi
     done
+    desktop_stats_stop
 
     local h; h=$(nv_holders)
     if [[ -n $h ]]; then
@@ -2978,8 +3074,13 @@ cmd_on() {
      The platform AML requires it, and its _QF5/_QF6 handlers disable the eGPU
      whenever the lock drops — including partway through a switch."
     else
-        info "skipping the EC lock/AC precheck — offset $(printf '0x%02x' "$EC_XGM_OFF") is unverified on"
-        info "this model (see '$0 ec'). The AML performs these checks itself regardless."
+        # 2026-12-19: a run with the bar left open lost the link after eight clean minutes (no AER
+        # errors first, card still powered), and with a screen on the eGPU that is a kernel panic.
+        # While the lock cannot be read, the user is the only check there is, so say it loudly.
+        warn "CHECK THE CABLE'S LOCK BAR IS CLOSED. This laptop's lock sensor cannot be read"
+        warn "(EC offset $(printf '0x%02x' "$EC_XGM_OFF") is unverified on this model, see '$0 ec'), so it is not checked."
+        warn "An unlocked connector can lose contact mid-run: the eGPU drops off the bus, and"
+        warn "with a monitor on it (go --display) the whole laptop crashes."
     fi
 
     local d; d=$(wedged_tasks)
@@ -3040,6 +3141,8 @@ $(printf '     %s\n' "$d")"
         info "Sealing the NVKMS door before the eGPU appears (--no-seal to skip)"
         seal_nvkms_door || die "could not seal $NVKMS_NODE — a client could bring the display engine up. --no-seal to proceed anyway."
     fi
+
+    external_hook_load || true
 
     info "Writing 1 to egpu_enable (timeout ${TIMEOUT}s)"
     [[ $DRY_RUN -eq 1 ]] && { ok "dry run — stopping before the write"; return 0; }
@@ -3207,13 +3310,29 @@ cmd_off() {
     # turns that into -EIO — which reads like a fault when nothing is wrong.
     if [[ $(read_attr "$ATTR_ENABLE") == 0 ]]; then
         ok "egpu_enable is already 0 — nothing to do"
+        external_hook_unload
         [[ $(read_attr "$FW/pending_reboot") == 1 ]] &&
             info "pending_reboot is set; reboot to settle the last change"
         return 0
     fi
 
+    # A run that died (the eGPU fell off the bus) with the dock still attached and powered: the
+    # firmware then never confirms the disable, and the write ends in EBUSY however long it is given.
+    # Checked here, before the display manager is stopped for nothing: on 2026-12-19 that ended the
+    # desktop session three times over before the dock came out.
+    local ebdf; ebdf=$(egpu_bdf || true)
+    if [[ $(read_attr "$ATTR_CONNECTED") == 1 ]] &&
+       { [[ -z $ebdf ]] || ! device_alive "$ebdf"; }; then
+        die "the eGPU is switched on but no longer answers on the bus, and the dock is still attached.
+     In this state the firmware refuses to switch it off (EBUSY) however long it is given.
+         1. unplug the XGM cable (or switch the dock's power supply off)
+         2. $0 off                  (then works, and brings the internal dGPU back)
+         3. plug the dock back in, lock it, and run go"
+    fi
+
     dm_stop_for_run
     release_internal_gpu
+    external_hook_unload
     info "Writing 0 to egpu_enable (timeout ${TIMEOUT}s)"
     [[ $DRY_RUN -eq 1 ]] && { ok "dry run — stopping before the write"; return 0; }
     command -v journalctl >/dev/null 2>&1 && journalctl --flush 2>/dev/null
@@ -3307,6 +3426,7 @@ Options for 'on' ('go' sets the ones marked *)
   --keep-desktop     from a TTY, do not stop/start the display manager around the run
   --restart-desktop  insist on it (refused from inside a desktop session)
   --no-capture       do not arm the hang capture
+  --no-external-hook do not load the external-GPU hook (kmod/) before switching the eGPU on
   --no-fbdev         require nvidia_drm fbdev=0 loaded ('drm nofbdev')
   --modeset-safe     require the 'drm safe' set loaded
   --link-gen N       pin the root port's target PCIe generation (1-4); 2 needs no
@@ -3363,6 +3483,7 @@ while [[ $# -gt 0 ]]; do
         --no-fbdev)   NO_FBDEV=1 ;;
         --no-kms)     NO_KMS=1 ;;
         --no-capture) AUTO_CAPTURE=0 ;;
+        --no-external-hook) EXTERNAL_HOOK=0 ;;
         --no-seal)    SEAL_NVKMS=0 ;;
         --audio)      NO_AUDIO=0 ;;
         --freeze-link) FREEZE_LINK=1 ;;

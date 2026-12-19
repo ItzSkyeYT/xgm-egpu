@@ -230,6 +230,34 @@ cat /sys/bus/pci/devices/<egpu-bdf>/power/control       # want: on
 
 ---
 
+## After a link drop, `off` and `go` fail and only a reboot helps
+
+The symptoms, in order: the game crashes or the screen on the eGPU freezes, the kernel log shows
+`Xid 79` and then `Attempting to remove device 0000:01:00.0 with non-zero usage count!`, `off` refuses or
+hangs, and the reboot later sits on a black screen until you hold the power button.
+
+NVIDIA's driver treats a card it does not recognise as external as if it were built in: when its link drops,
+it waits for every user of the card to let go before removing it. On the 620 open driver that count can leak,
+so the wait never ends, and it holds the lock every later eGPU switch needs. Closing programs does not help
+(on the reference machine nothing at all held the card and the wait still ran for ten minutes).
+[FINDINGS](../FINDINGS.md#a-link-drop-that-needs-a-reboot-the-620-open-driver) has the evidence.
+
+`go` works around it by loading a small helper module (`kmod/xgm_egpu_external.c`) right before it switches
+the eGPU on: NVIDIA then handles the XG Mobile like a Thunderbolt eGPU, and for those its own code skips the
+wait and removes a dead card straight away. That part comes from NVIDIA's source; no link has dropped here
+with the helper loaded yet, so it has not been seen happen. Check that the helper is active for the current run:
+
+```sh
+journalctl -k -b | grep xgm_egpu_external    # want: "... now 1 (treated as an external GPU)"
+```
+
+`go` prints the same as `eGPU handled as an external GPU (the hook fired)`. If it says the hook did not fire,
+or that it could not build it, install the kernel headers for your running kernel and run `go` again. Once a
+drop has already happened without the hook, a reboot is the only way out: unplug the dock first, and expect to
+hold the power button if the shutdown stalls.
+
+---
+
 ## GPU appears and binds, but will not initialise
 
 ```
@@ -352,6 +380,46 @@ monitor is detected but never lights up. Use `go --display`, then
 `desktop pin --outputs`, then log out and in: see "A monitor on the eGPU's own
 ports" in the [README](../README.md). If it is still black, send
 `xgm-egpu desktop status` and `ls /sys/class/drm` taken while the eGPU is on.
+
+---
+
+## The whole laptop crashes while a monitor is on the eGPU
+
+In display mode the desktop draws on the eGPU's screen. If the eGPU's PCIe link drops while it does
+(`pciehp: Slot(0): Link Down` in the kernel log), the NVIDIA driver removes the card while the desktop
+is still using its framebuffers, and the kernel panics: `connector HDMI-A-2 leaked`, then a
+`drm_framebuffer_free` BUG, then `Kernel panic - not syncing: Fatal exception`. This happened on the
+reference machine on 2026-12-19 (NVIDIA 620 open modules, the eGPU's first run in a new case), eight
+minutes into a clean run. In render mode the same drop usually takes only the game with it, so stay
+in render mode until a link has proven itself.
+
+The panic is the consequence; the real question is why the link dropped. No AER errors in the minutes
+before it points at power or a connector rather than a marginal signal (`xgm-egpu link` shows the
+counters).
+
+Reading what happened:
+
+- The panic screen's QR code holds the kernel's last messages, which the journal never gets (it stops
+  writing at the panic). Scan it with a phone and open the link: panic.archlinux.org decodes it in the
+  browser.
+- `journalctl -b -1 -k` (or `-2`, if the laptop rebooted twice) has everything up to the drop.
+- `go` arms the EFI pstore backend for the run, so the kernel also writes the crash into the firmware.
+  CachyOS (and other kernels built with `CONFIG_EFI_VARS_PSTORE_DEFAULT_DISABLE=y`) switches that
+  backend off again at boot, so those dumps are never read back or cleared. They pile up until the
+  firmware's space is full, and the next crash logs `pstore: backend (efi_pstore) writing error (-28)`
+  and saves almost nothing. To have them collected at every boot, add `efi_pstore.pstore_disable=0` to
+  the kernel command line and run `sudo systemctl enable systemd-pstore`: each crash then lands in
+  `/var/lib/systemd/pstore/` and the firmware copy is cleared.
+
+The old dumps are files under `/sys/firmware/efi/efivars/` named `dump-type0-...`. Copy them first if
+you want them (with `cat`: `cp` fails on that filesystem), then clear them:
+
+```sh
+sudo sh -c 'cd /sys/firmware/efi/efivars && for f in dump-type0-*-cfc8fc79-be2e-4ddc-97f0-9f98bfe298a0; do chattr -i "$f"; rm "$f"; done'
+```
+
+`cfc8fc79-be2e-4ddc-97f0-9f98bfe298a0` is Linux's crash-dump ID; nothing else in the firmware uses it.
+Never delete other EFI variables.
 
 ---
 
