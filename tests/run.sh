@@ -513,6 +513,10 @@ ln -sfn ../card1 "$T/dri/by-path/pci-0000:08:00.0-card"; ln -sfn ../card2 "$T/dr
 ln -sfn "$T/drivers/amdgpu" "$T/drm/card1/device/driver"; ln -sfn "$T/drivers/nvidia" "$T/drm/card2/device/driver"
 export XGM_DESKTOP_HOME=$T/home XGM_DRI_BY_PATH=$T/dri/by-path XGM_DRM_CLASS=$T/drm
 DRI_BY_PATH=$T/dri/by-path; DRM_CLASS=$T/drm
+# the pin reads these at login: render mode by default, no shutdown guard (a fake systemctl), no NVIDIA vendor
+printf 'N\n' > "$T/modeset"; NVDRM_MODESET=$T/modeset
+mkdir -p "$T/fakebin" "$T/run"; printf '#!/bin/sh\nexit 3\n' > "$T/fakebin/systemctl"; chmod +x "$T/fakebin/systemctl"
+PINENV="env PATH=$T/fakebin:$PATH XDG_RUNTIME_DIR=$T/run"
 out=$(DRY_RUN=0 sub cmd_desktop pin 2>&1); rc=$?
 assert_eq  "desktop pin -> rc 0"                         "$rc" "0"
 PIN=$T/home/.config/plasma-workspace/env/xgm-egpu-kwin.sh
@@ -523,6 +527,22 @@ assert_eq  "...and restricts kwin's render devices to the laptop's render node" 
 assert_has "pin reports the render node too"             "$out" "render node $T/dri/renderD128"
 assert_has "pin reports the checked value"               "$out" "kwin uses $T/dri/card1 \(amdgpu\)"
 assert_has "pin tells the rollback"                      "$out" "desktop unpin"
+DROPIN=$T/home/.config/systemd/user/plasma-kwin_wayland.service.d/xgm-egpu-no-nvidia.conf
+assert_has "pin writes kwin's drop-in"                   "$(cat "$DROPIN" 2>/dev/null)" "EnvironmentFile=-%t/xgm-egpu-kwin.env"
+pin_eval() { $PINENV /bin/sh -c 'unset KWIN_DRM_DEVICES KWIN_RENDER_NODES; . "$1"; printf %s "$KWIN_DRM_DEVICES|$KWIN_RENDER_NODES"' _ "$PIN"; }
+assert_eq  "render mode: kwin on the laptop's card only" "$(pin_eval)" "$T/dri/card1|$T/dri/renderD128"
+assert_has "...and its env file hides NVIDIA from kwin"  "$(cat "$T/run/xgm-egpu-kwin.env")" "VK_LOADER_DRIVERS_DISABLE=\*nvidia\*"
+# display mode: KMS on, an NVIDIA card with a render node, and 'go' ran in this boot (guard active)
+printf 'Y\n' > "$T/modeset"; printf '0x10de\n' > "$T/pci/0000:01:00.0/vendor"; printf '0x1002\n' > "$T/pci/0000:08:00.0/vendor"
+: > "$T/dri/renderD129"; ln -sfn ../renderD129 "$T/dri/by-path/pci-0000:01:00.0-render"
+assert_eq  "display mode after a crash (no guard): still the laptop only" "$(pin_eval)" "$T/dri/card1|$T/dri/renderD128"
+printf '#!/bin/sh\nexit 0\n' > "$T/fakebin/systemctl"
+assert_eq  "display mode after go: the eGPU is kwin's main GPU" "$(pin_eval)" "$T/dri/card2:$T/dri/card1|$T/dri/renderD129:$T/dri/renderD128"
+assert_eq  "...and kwin may use NVIDIA (empty env file)" "$(cat "$T/run/xgm-egpu-kwin.env")" ""
+assert_eq  "the check validates the laptop branch even then" "$(desktop_pin_check "$PIN")" "$T/dri/card1 (amdgpu), render node $T/dri/renderD128"
+printf 'N\n' > "$T/modeset"
+assert_eq  "render mode with the guard active: laptop only" "$(pin_eval)" "$T/dri/card1|$T/dri/renderD128"
+printf '#!/bin/sh\nexit 3\n' > "$T/fakebin/systemctl"
 out=$(sub cmd_desktop status 2>&1)
 assert_has "status validates the pin"                    "$out" "next login: kwin uses $T/dri/card1"
 echo "== desktop pin --outputs: kwin may drive the eGPU's ports, still renders on the laptop's card =="
@@ -533,6 +553,7 @@ assert_eq  "pin --outputs -> rc 0"                       "$rc" "0"
 assert_eq  "outputs pin leaves KWIN_DRM_DEVICES unset"   "$(/bin/sh -c 'unset KWIN_DRM_DEVICES; . "$1"; printf %s "$KWIN_DRM_DEVICES"' _ "$PIN")" ""
 assert_eq  "...but still restricts render nodes"         "$(/bin/sh -c 'unset KWIN_RENDER_NODES; . "$1"; printf %s "$KWIN_RENDER_NODES"' _ "$PIN")" "$T/dri/renderD128"
 assert_has "...and validates as outputs mode"            "$out" "outputs mode"
+assert_eq  "...and leaves kwin free to use NVIDIA"       "$($PINENV /bin/sh -c '. "$1"' _ "$PIN"; cat "$T/run/xgm-egpu-kwin.env")" ""
 PIN_OUTPUTS=0
 echo "== desktop_pin_check catches the 2026-09-09 mistake =="
 printf 'export KWIN_DRM_DEVICES=%s\n' "$T/dri/by-path/pci-0000:08:00.0-card" > "$T/bad1.sh"
@@ -549,6 +570,7 @@ assert_eq  "pin with no by-path link -> refuses"         "$rc" "1"
 ln -sfn ../card1 "$T/dri/by-path/pci-0000:08:00.0-card"
 out=$(DRY_RUN=0 sub cmd_desktop unpin 2>&1)
 assert_eq  "unpin removes the file"                      "$(ls "$T/home/.config/plasma-workspace/env/" 2>/dev/null | wc -l)" "0"
+assert_eq  "...and kwin's drop-in"                       "$(ls "$T/home/.config/systemd/user/plasma-kwin_wayland.service.d/" 2>/dev/null | wc -l)" "0"
 out=$(sub cmd_desktop bogus 2>&1); rc=$?
 assert_eq  "desktop bogus -> rc 1"                       "$rc" "1"
 unset XGM_DESKTOP_HOME XGM_DRI_BY_PATH XGM_DRM_CLASS

@@ -244,8 +244,9 @@ so the wait never ends, and it holds the lock every later eGPU switch needs. Clo
 
 `go` works around it by loading a small helper module (`kmod/xgm_egpu_external.c`) right before it switches
 the eGPU on: NVIDIA then handles the XG Mobile like a Thunderbolt eGPU, and for those its own code skips the
-wait and removes a dead card straight away. That part comes from NVIDIA's source; no link has dropped here
-with the helper loaded yet, so it has not been seen happen. Check that the helper is active for the current run:
+wait and removes a dead card straight away (seen on the first drop with it loaded, 2026-12-20). In display
+mode that is not enough: the desktop is drawing on the card that vanished, and the teardown hangs in NVIDIA's
+display layer instead. Check that the helper is active for the current run:
 
 ```sh
 journalctl -k -b | grep xgm_egpu_external    # want: "... now 1 (treated as an external GPU)"

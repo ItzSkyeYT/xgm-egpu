@@ -141,6 +141,7 @@ RESTART_DESKTOP=auto  # from a TTY with a display manager active: stop it before
 DM_STOPPED=           # which display manager this run stopped, for the exit hook
 RELAUNCH=1            # relaunch what --force-kill closed once the run ends (--no-relaunch)
 GUARD_UNIT=${XGM_GUARD_UNIT:-/etc/systemd/system/xgm-egpu-active.service}   # see shutdown guard
+NVDRM_MODESET=${XGM_NVDRM_MODESET:-/sys/module/nvidia_drm/parameters/modeset}   # read by the desktop pin at login
 PIN_OUTPUTS=0         # desktop pin --outputs: let kwin drive the eGPU's ports too (it then holds
                       # the eGPU while it is on, so 'off' must run from a TTY)
 GO_MODE=render        # go: render (drm nokms, sealed door) | display (drm nofbdev, KMS on) — --display
@@ -279,9 +280,9 @@ desktop_pin_check() {
     local file=$1 v name drv outputs=0
     [[ -r $file ]] || { echo "pin file missing"; return 1; }
     grep -q '^# outputs: eGPU allowed' "$file" && outputs=1
-    [[ $(/bin/sh -c 'unset KWIN_DISABLE_VULKAN; . "$1" >/dev/null 2>&1; printf %s "$KWIN_DISABLE_VULKAN"' _ "$file" 2>/dev/null) == 1 ]] || { echo "KWIN_DISABLE_VULKAN is not 1 — kwin's Vulkan probe would open the NVIDIA driver"; return 1; }
+    [[ $(XGM_PIN_CHECK=1 /bin/sh -c 'unset KWIN_DISABLE_VULKAN; . "$1" >/dev/null 2>&1; printf %s "$KWIN_DISABLE_VULKAN"' _ "$file" 2>/dev/null) == 1 ]] || { echo "KWIN_DISABLE_VULKAN is not 1 — kwin's Vulkan probe would open the NVIDIA driver"; return 1; }
     # unset first: a session that already has the pin exported would otherwise validate any file
-    v=$(/bin/sh -c 'unset KWIN_DRM_DEVICES; . "$1" >/dev/null 2>&1; printf %s "$KWIN_DRM_DEVICES"' _ "$file" 2>/dev/null)
+    v=$(XGM_PIN_CHECK=1 /bin/sh -c 'unset KWIN_DRM_DEVICES; . "$1" >/dev/null 2>&1; printf %s "$KWIN_DRM_DEVICES"' _ "$file" 2>/dev/null)
     if [[ -z $v ]]; then
         [[ $outputs -eq 1 ]] || { echo "sourcing $file yields an EMPTY KWIN_DRM_DEVICES (kwin would then use every GPU — harmless, but not pinned)"; return 1; }
     else
@@ -292,7 +293,7 @@ desktop_pin_check() {
         [[ $drv == nvidia ]] && { echo "value '$v' is the NVIDIA card — that is the one to keep kwin OFF"; return 1; }
     fi
     local r rn rdrv
-    r=$(/bin/sh -c 'unset KWIN_RENDER_NODES; . "$1" >/dev/null 2>&1; printf %s "$KWIN_RENDER_NODES"' _ "$file" 2>/dev/null)
+    r=$(XGM_PIN_CHECK=1 /bin/sh -c 'unset KWIN_RENDER_NODES; . "$1" >/dev/null 2>&1; printf %s "$KWIN_RENDER_NODES"' _ "$file" 2>/dev/null)
     if [[ -n $r ]]; then
         [[ $r == *:* ]] && { echo "KWIN_RENDER_NODES '$r' contains ':'"; return 1; }
         rn=$(basename "$r"); [[ $rn =~ ^renderD[0-9]+$ && -e $r ]] || { echo "KWIN_RENDER_NODES '$r' is not an existing render node"; return 1; }
@@ -303,11 +304,104 @@ desktop_pin_check() {
     else echo "$v (${drv:-driver unknown})${r:+, render node $r}"; fi
 }
 
+# The pin file Plasma sources at every login. Default ("auto"): kwin draws and drives screens on the
+# laptop's own GPU only, and a kwin-only environment file hides the NVIDIA driver from it, because a kwin
+# holding NVIDIA when the eGPU's link drops leaves the teardown hanging until a power cycle (2026-12-19,
+# 2026-12-20). In display mode, and only after 'go' ran in this boot, the eGPU becomes kwin's main GPU
+# instead: it composes there and drives the eGPU's monitor directly (60 fps where kwin on the laptop's
+# GPU copied every frame through the CPU, 2026-12-19). The 'go ran in this boot' test is the shutdown
+# guard: after a crash the firmware brings the eGPU back at boot without 'go', and making that card kwin's
+# main GPU froze the desktop (2026-12-20). --outputs keeps the older layout: kwin renders on the laptop's
+# GPU and may drive the eGPU's ports, and so may use the NVIDIA driver.
+desktop_pin_body() {
+    local bdf=$1 bypath=$2 mode=${3:-auto}
+    local render=${bypath%-card}-render guard; guard=$(basename "$GUARD_UNIT")
+    cat <<EOS
+# xgm-egpu desktop pin ($mode), sourced by Plasma at every login. Written by 'xgm-egpu desktop pin'.
+# If the session ever fails to start: from a TTY,  xgm-egpu desktop unpin  (or remove this file).
+#
+# KWIN_DRM_DEVICES / KWIN_RENDER_NODES: which GPUs kwin drives screens on and draws with (resolved
+# cardN / renderDN paths; the lists are colon-separated, so never a by-path name: 2026-09-09).
+# KWIN_DISABLE_VULKAN: kwin's Vulkan probe opens the NVIDIA driver whatever else is set (2026-09-09).
+# \$XDG_RUNTIME_DIR/xgm-egpu-kwin.env: read by kwin alone (plasma-kwin_wayland drop-in
+# xgm-egpu-no-nvidia.conf). It hides the NVIDIA driver from kwin; apps and games keep it.
+EOS
+    if [[ $mode == outputs ]]; then
+        cat <<EOS
+# outputs: eGPU allowed
+# Older layout: kwin renders on the laptop's GPU ($bdf) and may drive the eGPU's ports, so it holds
+# the eGPU while it is on ('off' from a TTY) and is not kept off the NVIDIA driver.
+xgm_render=\$(readlink -f "$render" 2>/dev/null)
+case "\$xgm_render" in
+    */renderD[0-9]*) export KWIN_RENDER_NODES="\$xgm_render" ;;
+esac
+if [ -z "\$XGM_PIN_CHECK" ] && [ -n "\$XDG_RUNTIME_DIR" ] && [ -d "\$XDG_RUNTIME_DIR" ]; then
+    : > "\$XDG_RUNTIME_DIR/xgm-egpu-kwin.env"
+fi
+unset xgm_render
+export KWIN_DISABLE_VULKAN=1
+EOS
+        return
+    fi
+    cat <<EOS
+# auto: the laptop's GPU ($bdf) only. In display mode, once 'xgm-egpu go --display' has run in THIS
+# boot ($guard active) and nvidia_drm has KMS on, the eGPU becomes kwin's main GPU and drives its
+# monitor directly. Never after a crash: the firmware then brings the eGPU back at boot without 'go',
+# and making that card kwin's main GPU froze the desktop (2026-12-20).
+xgm_card=\$(readlink -f "$bypath" 2>/dev/null)
+xgm_render=\$(readlink -f "$render" 2>/dev/null)
+xgm_main=laptop
+if [ -z "\$XGM_PIN_CHECK" ] && [ "\$(cat "$NVDRM_MODESET" 2>/dev/null)" = Y ] &&
+   systemctl is-active --quiet $guard 2>/dev/null; then
+    for xgm_link in "$DRI_BY_PATH"/pci-*-card; do
+        xgm_bdf=\${xgm_link##*/pci-}; xgm_bdf=\${xgm_bdf%-card}
+        [ "\$(cat "$SYSFS_PCI/\$xgm_bdf/vendor" 2>/dev/null)" = 0x10de ] || continue
+        xgm_egpu_card=\$(readlink -f "\$xgm_link" 2>/dev/null)
+        xgm_egpu_render=\$(readlink -f "\${xgm_link%-card}-render" 2>/dev/null)
+    done
+    case "\$xgm_egpu_card:\$xgm_egpu_render:\$xgm_card:\$xgm_render" in
+        */card[0-9]*:*/renderD[0-9]*:*/card[0-9]*:*/renderD[0-9]*)
+            export KWIN_DRM_DEVICES="\$xgm_egpu_card:\$xgm_card"       # first = kwin's main GPU
+            export KWIN_RENDER_NODES="\$xgm_egpu_render:\$xgm_render"
+            xgm_main=egpu ;;
+    esac
+fi
+if [ "\$xgm_main" = laptop ]; then
+    case "\$xgm_card" in */card[0-9]*) export KWIN_DRM_DEVICES="\$xgm_card" ;; esac
+    case "\$xgm_render" in */renderD[0-9]*) export KWIN_RENDER_NODES="\$xgm_render" ;; esac
+fi
+if [ -z "\$XGM_PIN_CHECK" ] && [ -n "\$XDG_RUNTIME_DIR" ] && [ -d "\$XDG_RUNTIME_DIR" ]; then
+    if [ "\$xgm_main" = laptop ]; then
+        printf '%s\n' '__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json' \\
+            'VK_LOADER_DRIVERS_DISABLE=*nvidia*' > "\$XDG_RUNTIME_DIR/xgm-egpu-kwin.env"
+    else
+        : > "\$XDG_RUNTIME_DIR/xgm-egpu-kwin.env"
+    fi
+fi
+unset xgm_card xgm_render xgm_main xgm_link xgm_bdf xgm_egpu_card xgm_egpu_render
+export KWIN_DISABLE_VULKAN=1
+EOS
+}
+
+# kwin's systemd unit reads the per-login file the pin writes; '-' = fine when it is missing.
+desktop_dropin_body() {
+    cat <<'EOS'
+# xgm-egpu: kwin reads the variables the desktop pin (~/.config/plasma-workspace/env/xgm-egpu-kwin.sh)
+# writes at each login: by default they keep kwin off the NVIDIA driver, because a kwin holding it when
+# the eGPU's link drops leaves the teardown hanging until a power cycle. Apps and games are not affected.
+# Written by 'xgm-egpu desktop pin'; 'xgm-egpu desktop unpin' removes it.
+[Service]
+EnvironmentFile=-%t/xgm-egpu-kwin.env
+EOS
+}
+
 cmd_desktop() {
     local sub=${1:-status} user home f bdf bypath pid chk
     user=${SUDO_USER:-$(id -un)}
     home=${XGM_DESKTOP_HOME:-$(getent passwd "$user" | cut -d: -f6)}
     f="$home/.config/plasma-workspace/env/xgm-egpu-kwin.sh"
+    local dropin="$home/.config/systemd/user/plasma-kwin_wayland.service.d/xgm-egpu-no-nvidia.conf"
+    local uid; uid=$(id -u "$user" 2>/dev/null)
     bdf=$(boot_vga_bdf || true)
     bypath="$DRI_BY_PATH/pci-${bdf:-unknown}-card"
     case $sub in
@@ -318,6 +412,12 @@ cmd_desktop() {
             else printf '  pin file:           %s  -> BROKEN: %s\n' "$f" "$chk"; printf '                      remove it:  %s desktop unpin\n' "$0"; fi
         else
             printf '  pin file:           none — kwin may open the NVIDIA GPU and hold it (%s desktop pin)\n' "$0"
+        fi
+        printf '  kwin drop-in:       %s\n' "$( [[ -f $dropin ]] && echo "$dropin" || echo "missing — kwin is not kept off NVIDIA ($0 desktop pin)")"
+        local envf=/run/user/$uid/xgm-egpu-kwin.env
+        if [[ -f $envf ]]; then
+            if [[ -s $envf ]]; then printf '  this login:         kwin kept off the NVIDIA driver\n'
+            else printf '  this login:         kwin may use the NVIDIA driver (display mode with the eGPU as its main GPU, or --outputs)\n'; fi
         fi
         pid=$(pgrep -x kwin_wayland | head -1)
         if [[ -n $pid ]]; then
@@ -338,46 +438,37 @@ cmd_desktop() {
         [[ $EUID -eq 0 && -z $SUDO_USER ]] && die "run this as your own user (no sudo), or via sudo from your session — it writes to that user's ~/.config"
         [[ -e $bypath ]] || die "$bypath does not exist — cannot pin without a stable path to the laptop's card"
         [[ $DRY_RUN -eq 1 ]] && { info "would write $f (resolves $bypath at each login) and validate it"; return 0; }
-        mkdir -p "$(dirname "$f")" || die "cannot create $(dirname "$f")"
-        cat > "$f" <<EOS
-# xgm-egpu: keep kwin's RENDERING on the laptop's own GPU (boot_vga $bdf) so it never
-# opens or holds the NVIDIA GPU.
-# KWIN_DISABLE_VULKAN: kwin's Vulkan device probe at startup opens the NVIDIA driver
-# (and keeps /dev/nvidia0 open) regardless of KWIN_DRM_DEVICES — 2026-09-09 23:00.
-# KWIN_RENDER_NODES: kwin otherwise creates a render device on EVERY render node it
-# finds (GpuManager::scanForRenderDevices) and holds the NVIDIA one open, which pins
-# nvidia_drm and makes kwin a holder of the eGPU. Colon-separated, resolved at login.
-# KWIN_DRM_DEVICES (default pin only): which KMS devices kwin may drive outputs on.
-#   'desktop pin --outputs' leaves it unset so a monitor on the eGPU's ports works;
-#   kwin then holds the eGPU while it is on, and 'off' must run from a TTY.
-# If the session ever fails to start: from a TTY,  xgm-egpu desktop unpin  (or rm this file).
-$( [[ $PIN_OUTPUTS -eq 1 ]] && printf '# outputs: eGPU allowed\n' )
-xgm_card=\$(readlink -f "$bypath" 2>/dev/null)
-case "\$xgm_card" in
-    */card[0-9]*) $( [[ $PIN_OUTPUTS -eq 1 ]] && printf ': ' )export KWIN_DRM_DEVICES="\$xgm_card" ;;
-esac
-xgm_render=\$(readlink -f "${bypath%-card}-render" 2>/dev/null)
-case "\$xgm_render" in
-    */renderD[0-9]*) export KWIN_RENDER_NODES="\$xgm_render" ;;
-esac
-unset xgm_card xgm_render
-export KWIN_DISABLE_VULKAN=1
-EOS
-        [[ $EUID -eq 0 && -n $SUDO_USER ]] && chown "$SUDO_USER:$(id -gn "$SUDO_USER")" "$f" "$(dirname "$f")" 2>/dev/null
+        mkdir -p "$(dirname "$f")" "$(dirname "$dropin")" || die "cannot create $(dirname "$f")"
+        desktop_pin_body "$bdf" "$bypath" "$( [[ $PIN_OUTPUTS -eq 1 ]] && echo outputs || echo auto)" > "$f"
+        desktop_dropin_body > "$dropin"
+        [[ $EUID -eq 0 && -n $SUDO_USER ]] && chown "$SUDO_USER:$(id -gn "$SUDO_USER")" "$f" "$(dirname "$f")" "$dropin" "$(dirname "$dropin")" 2>/dev/null
+        if [[ -z ${XGM_DESKTOP_HOME:-} ]]; then   # let the user's systemd see the drop-in (tests skip this)
+            if [[ $EUID -eq 0 && -n $SUDO_USER ]]; then systemctl --user -M "$SUDO_USER@" daemon-reload 2>/dev/null
+            else systemctl --user daemon-reload 2>/dev/null; fi
+        fi
         if chk=$(desktop_pin_check "$f"); then
             ok "wrote $f"
             ok "checked the way Plasma sources it: next login, kwin uses $chk"
-            [[ $PIN_OUTPUTS -eq 1 ]] && info "outputs mode: a monitor on the eGPU's ports works, and kwin holds the eGPU while it is on — run 'off' from a TTY (Ctrl+Alt+F3)"
+            ok "wrote $dropin (kwin reads the per-login variables)"
+            if [[ $PIN_OUTPUTS -eq 1 ]]; then
+                info "outputs mode: a monitor on the eGPU's ports works, and kwin holds the eGPU while it is on — run 'off' from a TTY (Ctrl+Alt+F3)"
+            else
+                info "display mode needs nothing more: after 'go --display', log out and in and the eGPU drives its monitor itself"
+            fi
             info "Log out and back in for it to take effect. Confirm with:  $0 desktop status"
             info "If the session ever fails to start: Ctrl+Alt+F3, log in, and run:  $0 desktop unpin"
         else
-            rm -f "$f"
+            rm -f "$f" "$dropin"
             die "the pin file did not validate ($chk) — removed it, nothing changed"
         fi
         ;;
       unpin)
-        [[ $DRY_RUN -eq 1 ]] && { info "would remove $f"; return 0; }
-        rm -f "$f" && ok "removed $f — kwin returns to opening every GPU at the next login"
+        [[ $DRY_RUN -eq 1 ]] && { info "would remove $f and $dropin"; return 0; }
+        rm -f "$f" "$dropin" && ok "removed $f and the kwin drop-in — kwin returns to opening every GPU at the next login"
+        if [[ -z ${XGM_DESKTOP_HOME:-} ]]; then
+            if [[ $EUID -eq 0 && -n $SUDO_USER ]]; then systemctl --user -M "$SUDO_USER@" daemon-reload 2>/dev/null
+            else systemctl --user daemon-reload 2>/dev/null; fi
+        fi
         ;;
       *) die "usage: $0 desktop [status|pin|unpin]" ;;
     esac
@@ -3395,10 +3486,12 @@ Settings (persisted in modprobe.d + the initramfs; reload-driver or a reboot app
                                allow PCIe Gen3 (NVreg_EnablePCIeGen3=1)
   xgm-egpu gsp [status|off|on] GSP firmware off/on (proprietary driver only)
   xgm-egpu desktop [status|pin|unpin]
-                               keep kwin off the NVIDIA GPU so the session survives 'on'.
-                               'pin --outputs': kwin may still drive a monitor on the
-                               eGPU's ports (rendering stays on the laptop's card); it
-                               then holds the eGPU, so 'off' must run from a TTY
+                               keep kwin off the NVIDIA GPU so the session survives 'on'
+                               and a link drop. After 'go --display' and a fresh login, the
+                               eGPU becomes kwin's main GPU and drives its monitor ('off'
+                               then runs from a TTY). 'pin --outputs': the older layout,
+                               kwin rendering on the laptop's card and driving the eGPU's
+                               ports too
   xgm-egpu reload-driver       unload + reload the stack so new settings load now
                                (eGPU off; --force-kill closes what holds the GPU)
 

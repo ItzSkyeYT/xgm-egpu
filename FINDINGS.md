@@ -1058,9 +1058,18 @@ ordinary GPU. NVIDIA's files are not changed.
 ones within two minutes. With it loaded, no boot logged a single Xid 79: about ten minutes of Deadzone: Rogue in
 render mode, then two hours in display mode with several game sessions and logins. Why it stops the drops is not
 known; the external flag changes more than the remove path (a guess: it skips the handler for the laptop's platform
-power requests). The faster removal itself has not been seen yet, because no link has dropped with the module loaded:
-that part rests on NVIDIA's code. Two test records from that evening that looked like quick removals turned out to be
-`go` ejecting the internal GPU and a deliberate `off`.
+power requests). Two test records from that evening that looked like quick removals turned out to be `go` ejecting
+the internal GPU and a deliberate `off`.
+
+**The first drop with the module loaded (2026-12-20 10:29:36).** Display mode, six minutes after `go --display`, on
+an idle desktop: the link logger shows Gen3 x8 with zero AER errors up to the second the link vanished, so power or
+the connector, not signal quality. The removal started at once, with no `non-zero usage count` wait: the module did
+what NVIDIA's code says it would. But KDE was drawing on the eGPU and its monitor, and tearing down a screen in use
+hung NVIDIA's display layer instead (`connector HDMI-A-2 leaked`, the hotplug thread stuck in nvidia_modeset): a
+frozen desktop and a forced power-off. After it, the firmware still had the eGPU on at the next boot, the card came
+back in a bad state, the desktop pin of the time made it KDE's main GPU, and that froze too ("Error while waiting for
+GPU progress"). The pin now does that only after `go` has run in the same boot. So the module turns a drop in
+render mode into a lost game; in display mode a drop still takes the desktop with it.
 
 ## Open questions
 

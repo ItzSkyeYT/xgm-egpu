@@ -106,13 +106,14 @@ and an OpenGL check run in your session).
 ### Display mode
 
 1. `sudo xgm-egpu go --display`
-2. `xgm-egpu desktop pin --outputs` (no sudo): the desktop may now use the eGPU's ports.
-3. Log out and back in. KDE only reads the pin at login, and the eGPU has to be on by then.
-4. If the new screen is off: System Settings → Display Configuration, switch it on and place it.
+2. Log out and back in. At login, `desktop pin` sees that `go --display` ran and makes the eGPU KDE's
+   main GPU, so it draws there and drives its monitor directly.
+3. If the new screen is off: System Settings → Display Configuration, switch it on and place it.
 
 To switch off, press Ctrl+Alt+F3, log in there and run `sudo xgm-egpu off`: it closes the login screen,
-switches the eGPU off and brings the login screen back. Or just shut down. Back to render mode:
-`xgm-egpu desktop pin`, log out and in, then `sudo xgm-egpu go`.
+switches the eGPU off and brings the login screen back. Or just shut down. Back to render mode: `off`
+as above, then `sudo xgm-egpu go`. Pinned with `--outputs` before? Run `xgm-egpu desktop pin` once more:
+that older layout copies every frame for the eGPU's monitor through the CPU.
 
 > [!CAUTION]
 > In display mode, if the eGPU loses its connection, the whole laptop crashes, not just the game. Lock
@@ -166,7 +167,7 @@ every reason for the link to retrain.
 | `on --freeze-link` | clocks locked at maximum (the GPU stays in P0), PCIe autonomous speed changes disabled on both ends | the idle-time speed downshift is the retrain that killed every run |
 | `on --no-kms` seal | `/dev/null` bind-mounted over `/dev/nvidia-modeset` for the run | KDE and every PRIME client would otherwise bring the display engine up themselves |
 | external-GPU helper | a kretprobe makes NVIDIA's driver treat the XG Mobile like a Thunderbolt eGPU | on the 620 driver a link drop otherwise wedges the PCIe hotplug lock until a power cycle |
-| `desktop pin` | `KWIN_DRM_DEVICES` pinned to the laptop's card | otherwise KDE holds the internal GPU, and it would have to be killed for the eject |
+| `desktop pin` | KDE on the laptop's card and off the NVIDIA driver; in display mode, after `go`, the eGPU as KDE's main GPU | a KDE holding NVIDIA has to be killed for the eject, and a link drop then hangs until a power cycle |
 
 The cost is about 40 W at idle on the dock, because the GPU never leaves P0.
 
@@ -219,11 +220,11 @@ four edges). Nothing in it has been printed yet.
 - Whether the idle speed downshift can be stopped without locking the clocks, which costs about 40 W at
   idle.
 - NVIDIA's open modules (the 620 branch, on the reference machine since 2026-12-13) dropped the link in
-  every game until the external-GPU helper went in, and none since. Why the helper stops the drops isn't
-  known yet ([FINDINGS](FINDINGS.md#a-link-drop-that-needs-a-reboot-the-620-open-driver)).
-- In display mode on 620, KDE drawing on the laptop's GPU copies every frame for the eGPU's monitor
-  through the CPU. Making the eGPU KDE's main GPU instead held a locked 60 fps at 1080p in Deadzone:
-  Rogue on the reference machine, but it isn't a `desktop pin` option yet.
+  every game until the external-GPU helper went in, and far less since: one drop in about three hours,
+  on an idle desktop. Why the helper makes the difference isn't known yet
+  ([FINDINGS](FINDINGS.md#a-link-drop-that-needs-a-reboot-the-620-open-driver)).
+- In display mode, a link drop still freezes the desktop even with the helper: KDE is drawing on the card
+  that vanished, and NVIDIA's display layer hangs tearing down a screen in use (2026-12-20).
 - Why Hybrid mode panics on the 2023 X13 with an RTX 4070 inside: an `xgm-egpu logs show` from such a
   run would tell.
 - Official docks: the reference machine is about as marginal as a build gets. An official dock may not
