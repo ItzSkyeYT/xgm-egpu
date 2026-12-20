@@ -79,6 +79,9 @@ Not listed? Try it and add a row, working or not: `xgm-egpu report` prints one.
 - Kernel headers for the running kernel (`linux-cachyos-headers` on CachyOS, `linux-headers` on Arch).
   `go` builds a small helper from [kmod/](kmod/) with them, so that if the eGPU's link ever drops you
   don't need a reboot to get it back ([why](docs/TROUBLESHOOTING.md#after-a-link-drop-off-and-go-fail-and-only-a-reboot-helps)).
+  The helper isn't signed, so with Secure Boot on, the kernel may refuse to load it. Sign it with the same
+  key as your NVIDIA modules (it's built in `/var/lib/xgm-egpu/kmod/<kernel>/`), or go without it: `go`
+  says so and carries on.
 - KDE Plasma on Wayland is what it's tested on. Everything but `desktop pin` works elsewhere too.
 
 ## Two ways to play

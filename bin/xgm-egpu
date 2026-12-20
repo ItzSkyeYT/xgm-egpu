@@ -553,7 +553,10 @@ external_hook_load() {
     if insmod "$ko" 2>/dev/null; then
         HOOK_LOADED_AT=$(date +%s); ok "  hook loaded"
     else
-        warn "  insmod failed: continuing WITHOUT the hook"; return 1
+        warn "  insmod failed: continuing WITHOUT the hook"
+        grep -qE '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null &&
+            warn "  kernel lockdown is on (Secure Boot): it refuses unsigned modules. Sign $ko with your MOK key, or use --no-external-hook"
+        return 1
     fi
 }
 
